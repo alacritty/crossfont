@@ -1,6 +1,6 @@
 //! Font rendering based on CoreText.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::iter;
 use std::path::PathBuf;
@@ -22,12 +22,12 @@ use core_text::font::{
 use core_text::font_collection::create_for_family;
 use core_text::font_descriptor::{
     self, kCTFontColorGlyphsTrait, kCTFontDefaultOrientation, kCTFontEnabledAttribute,
-    CTFontDescriptor, SymbolicTraitAccessors,
+    CTFontDescriptor, SymbolicTraitAccessors, TraitAccessors,
 };
 use objc2::rc::{autoreleasepool, Retained};
 use objc2_foundation::{ns_string, NSNumber, NSObject, NSObjectProtocol, NSString, NSUserDefaults};
 
-use log::{trace, warn};
+use log::{info, trace, warn};
 use once_cell::sync::Lazy;
 
 pub mod byte_order;
@@ -99,11 +99,16 @@ impl Descriptor {
 pub struct CoreTextRasterizer {
     fonts: HashMap<FontKey, Font>,
     keys: HashMap<(FontDesc, Size), FontKey>,
+    logged_families: HashSet<String>,
 }
 
 impl crate::Rasterize for CoreTextRasterizer {
     fn new() -> Result<CoreTextRasterizer, Error> {
-        Ok(CoreTextRasterizer { fonts: HashMap::new(), keys: HashMap::new() })
+        Ok(CoreTextRasterizer {
+            fonts: HashMap::new(),
+            keys: HashMap::new(),
+            logged_families: HashSet::new(),
+        })
     }
 
     /// Get metrics for font specified by FontKey.
@@ -162,11 +167,15 @@ impl CoreTextRasterizer {
         size: Size,
     ) -> Result<Font, Error> {
         let descriptors = descriptors_for_family(&desc.name[..]);
+        if self.logged_families.insert(desc.name.clone()) {
+            log_font_descriptors(&desc.name, size.as_pt(), &descriptors);
+        }
         for descriptor in descriptors {
             if descriptor.style_name == style {
-                // Found the font we want.
                 let size = f64::from(size.as_pt());
                 let font = descriptor.to_font(size, true);
+                let advance = font.glyph_advance('0');
+                info!("  -> Selected: {:?}  advance={:.3}px", descriptor.style_name, advance);
                 return Ok(font);
             }
         }
@@ -183,15 +192,41 @@ impl CoreTextRasterizer {
     ) -> Result<Font, Error> {
         let bold = weight == Weight::Bold;
         let italic = slant != Slant::Normal;
-        let size = f64::from(size.as_pt());
+        let size_f64 = f64::from(size.as_pt());
 
         let descriptors = descriptors_for_family(&desc.name[..]);
-        for descriptor in descriptors {
-            let font = descriptor.to_font(size, true);
-            if font.is_bold() == bold && font.is_italic() == italic {
-                // Found the font we want.
-                return Ok(font);
+        if self.logged_families.insert(desc.name.clone()) {
+            log_font_descriptors(&desc.name, size.as_pt(), &descriptors);
+        }
+
+        // Score each candidate and pick the best match.
+        // Lower score = better match.
+        let mut best: Option<(f64, usize)> = None;
+        for (idx, descriptor) in descriptors.iter().enumerate() {
+            let font = descriptor.to_font(size_f64, false);
+            if font.is_bold() != bold || font.is_italic() != italic {
+                continue;
             }
+
+            let traits = descriptor.ct_descriptor.traits();
+            // Prefer normal width (0.0 in CoreText's normalized scale).
+            let width_penalty = traits.normalized_width().abs();
+            // Prefer weight closest to the request.
+            let target_weight = if bold { 0.4 } else { 0.0 };
+            let weight_penalty = (traits.normalized_weight() - target_weight).abs();
+            let score = width_penalty * 10.0 + weight_penalty;
+
+            if best.map_or(true, |(s, _)| score < s) {
+                best = Some((score, idx));
+            }
+        }
+
+        if let Some((_, idx)) = best {
+            let descriptor = &descriptors[idx];
+            let font = descriptor.to_font(size_f64, true);
+            let advance = font.glyph_advance('0');
+            info!("  -> Selected: {:?}  advance={:.3}px", descriptor.style_name, advance);
+            return Ok(font);
         }
 
         Err(Error::FontNotFound(desc.to_owned()))
@@ -204,6 +239,23 @@ impl CoreTextRasterizer {
                 self.get_matching_face(desc, slant, weight, size)
             },
         }
+    }
+}
+
+/// Log all available font descriptors for a family.
+fn log_font_descriptors(family: &str, size_pt: f32, descriptors: &[Descriptor]) {
+    info!("Font family {:?} at {:.1}pt ({} variants):", family, size_pt, descriptors.len());
+    for descriptor in descriptors {
+        let traits = descriptor.ct_descriptor.traits();
+        let weight = traits.normalized_weight();
+        let width = traits.normalized_width();
+        let symbolic = traits.symbolic_traits();
+        let bold = (symbolic & 2) != 0;
+        let italic = (symbolic & 1) != 0;
+        info!(
+            "  {:30}  weight={:>7.3}  width={:>7.3}  bold={:<5}  italic={:<5}",
+            descriptor.style_name, weight, width, bold, italic,
+        );
     }
 }
 
