@@ -39,4 +39,15 @@ objc2-foundation = { version = "0.2.2", features = [
 
 [target.'cfg(windows)'.dependencies]
 dwrote = { version = "0.11" }
-winapi = { version = "0.3", features = ["impl-default"] }
+winapi = { version = "0.3", features = [
+    "impl-default",
+    "d3d9types",
+    "dwrite",
+    "dwrite_2",
+    "minwindef",
+    "ntdef",
+    "unknwnbase",
+    "windef",
+    "winerror",
+    "winnls",
+] }
